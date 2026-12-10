@@ -7,9 +7,10 @@ __pycache__/
 venv/
 .env
 
-# Runtime artifacts & generated demo data
+# Runtime artifacts & generated demo/live cache data
 artifacts/
 data/demo/
+data/live/
 
 # Frontend dependencies & build output
 frontend/node_modules/

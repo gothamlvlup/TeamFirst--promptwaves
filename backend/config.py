@@ -29,6 +29,7 @@ class DeskConfig:
     artifacts_dir: Path
     quarantine_log_path: Path
     cutoff_date: str | None = None
+    data_mode: str = "anonymised"
     alpha_weight: float = 0.25
     probability_floor: float = 0.02
     probability_ceiling: float = 0.98
@@ -64,6 +65,7 @@ def load_config(project_root: Path | None = None) -> DeskConfig:
         artifacts_dir=artifacts_dir,
         quarantine_log_path=quarantine_log_path,
         cutoff_date=os.getenv("PROMPTWAVES_CUTOFF_DATE") or None,
+        data_mode=os.getenv("PROMPTWAVES_DATA_MODE", "anonymised"),
         alpha_weight=float(os.getenv("PROMPTWAVES_ALPHA_WEIGHT", "0.25")),
         kelly_fraction=float(os.getenv("PROMPTWAVES_KELLY_FRACTION", "0.25")),
         max_single_stock_weight=float(os.getenv("PROMPTWAVES_MAX_STOCK_WEIGHT", "0.10")),

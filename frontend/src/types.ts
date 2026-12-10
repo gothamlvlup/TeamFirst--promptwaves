@@ -130,6 +130,7 @@ export interface ResearchDeskReport {
   generated_at_utc: string;
   educational_disclaimer: string;
   dataset_info: {
+    data_mode?: string;
     cutoff_date: string;
     is_synthetic_demo: boolean;
     company_count: number;
@@ -137,6 +138,7 @@ export interface ResearchDeskReport {
     approved_docs: number;
     filtered_post_cutoff_rows: number;
     filtered_post_cutoff_docs: number;
+    live_source_status?: Record<string, unknown> | null;
   };
   security_summary: {
     total_quarantined: number;

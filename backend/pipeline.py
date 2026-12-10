@@ -9,9 +9,10 @@ import json
 from pathlib import Path
 
 from backend.config import EDUCATIONAL_DISCLAIMER, DeskConfig, load_config
-from backend.data_loader import load_dataset
+from backend.data_loader import LoadedDataset, load_dataset
 from backend.demo_dataset import build_synthetic_dataset
 from backend.explainability import build_retail_brief, localize_retail_brief
+from backend.live_nse import fetch_live_nse_dataset
 from backend.llm_router import TieredLLMRouter
 from backend.quant import (
     build_feature_panel,
@@ -49,14 +50,32 @@ def run_research_desk(
     use_demo_if_missing: bool = True,
     max_companies: int | None = None,
     language_code: str = "en",
+    data_mode: str | None = None,
+    tickers: list[str] | None = None,
+    override_dataset: LoadedDataset | None = None,
+    live_source_status: dict[str, object] | None = None,
 ) -> dict[str, object]:
     """Execute the full security -> quant -> 4-agent debate -> portfolio -> UX pipeline."""
     active_config = config if config is not None else load_config()
-    active_data_dir, is_synthetic_demo = _resolve_data_directory(
-        active_config, use_demo_if_missing=use_demo_if_missing
-    )
+    resolved_mode = (data_mode or active_config.data_mode or "anonymised").strip().lower()
+    active_live_status = live_source_status
 
-    dataset = load_dataset(active_data_dir, cutoff_date=active_config.cutoff_date)
+    if override_dataset is not None:
+        dataset = override_dataset
+        is_synthetic_demo = False
+    elif resolved_mode == "live_nse":
+        live_result = fetch_live_nse_dataset(
+            cache_dir=active_config.project_root / "data" / "live",
+            tickers=tickers,
+        )
+        dataset = live_result.dataset
+        active_live_status = live_result.source_status
+        is_synthetic_demo = False
+    else:
+        active_data_dir, is_synthetic_demo = _resolve_data_directory(
+            active_config, use_demo_if_missing=use_demo_if_missing
+        )
+        dataset = load_dataset(active_data_dir, cutoff_date=active_config.cutoff_date)
     llm_router = TieredLLMRouter(
         cheap_model=active_config.cheap_model,
         debate_model=active_config.debate_model,
@@ -125,7 +144,7 @@ def run_research_desk(
         )
 
     debate_results = {}
-    worker_count = min(4, max(1, len(target_companies)))
+    worker_count = 1 if llm_router.is_local_endpoint else min(4, max(1, len(target_companies)))
     with ThreadPoolExecutor(max_workers=worker_count) as executor:
         for company_code, company_debate in executor.map(evaluate_single_company, target_companies):
             debate_results[company_code] = company_debate
@@ -226,6 +245,7 @@ def run_research_desk(
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "educational_disclaimer": EDUCATIONAL_DISCLAIMER,
         "dataset_info": {
+            "data_mode": resolved_mode,
             "cutoff_date": dataset.cutoff_date,
             "is_synthetic_demo": is_synthetic_demo,
             "company_count": len(target_companies),
@@ -233,6 +253,7 @@ def run_research_desk(
             "approved_docs": len(rumour_gate_result.approved_documents),
             "filtered_post_cutoff_rows": dataset.filtered_post_cutoff_rows,
             "filtered_post_cutoff_docs": dataset.filtered_post_cutoff_docs,
+            "live_source_status": active_live_status,
         },
         "security_summary": {
             "total_quarantined": len(all_quarantined),

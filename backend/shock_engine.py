@@ -132,12 +132,20 @@ def inject_live_shock_and_diff(
     is_macro: bool = False,
 ) -> dict[str, object]:
     """Inject a live shock document and compute Before vs. After portfolio/thesis diffs."""
-    active_data_dir, unused_is_demo = _resolve_data_directory(
-        config, use_demo_if_missing=True
-    )
-    del unused_is_demo
+    baseline_info = baseline_report.get("dataset_info", {})
+    baseline_mode = baseline_info.get("data_mode", "anonymised")
+    live_cache_dir = config.project_root / "data" / "live"
+    if baseline_mode == "live_nse" and (live_cache_dir / "prices.csv").exists():
+        active_data_dir = live_cache_dir
+        effective_cutoff = baseline_info.get("cutoff_date") or config.cutoff_date
+    else:
+        active_data_dir, unused_is_demo = _resolve_data_directory(
+            config, use_demo_if_missing=True
+        )
+        del unused_is_demo
+        effective_cutoff = config.cutoff_date
 
-    dataset = load_dataset(active_data_dir, cutoff_date=config.cutoff_date)
+    dataset = load_dataset(active_data_dir, cutoff_date=effective_cutoff)
     shock_doc = build_shock_document(
         cutoff_date=dataset.cutoff_date,
         preset_id=preset_id,

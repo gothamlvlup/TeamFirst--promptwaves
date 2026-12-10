@@ -5,8 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import json
 import os
+import re
+import threading
 import time
 import requests
+
+JSON_BLOCK_PATTERN = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -44,6 +48,32 @@ class CostLedger:
         }
 
 
+def extract_json_payload(raw_text: str) -> dict[str, object]:
+    """Parse JSON from raw LLM output, stripping markdown code fences if present."""
+    stripped = raw_text.strip()
+    try:
+        parsed = json.loads(stripped)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+
+    fenced_match = JSON_BLOCK_PATTERN.search(stripped)
+    if fenced_match:
+        parsed = json.loads(fenced_match.group(1))
+        if isinstance(parsed, dict):
+            return parsed
+
+    first_brace = stripped.find("{")
+    last_brace = stripped.rfind("}")
+    if first_brace != -1 and last_brace > first_brace:
+        parsed = json.loads(stripped[first_brace : last_brace + 1])
+        if isinstance(parsed, dict):
+            return parsed
+
+    raise ValueError(f"Model output did not contain a valid JSON object: {stripped[:200]}")
+
+
 class TieredLLMRouter:
     """Routes cheap vs. strong reasoning requests with safe offline mock fallback."""
 
@@ -52,13 +82,22 @@ class TieredLLMRouter:
         cheap_model: str = "gemini-2.5-flash",
         debate_model: str = "gemini-2.5-pro",
         provider: str = "auto",
-        timeout_seconds: int = 45,
+        timeout_seconds: int | None = None,
     ) -> None:
         self.cheap_model = cheap_model
         self.debate_model = debate_model
-        self.timeout_seconds = timeout_seconds
         self.ledger = CostLedger()
         self.provider = self._resolve_provider(provider)
+        base_url = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").strip().lower()
+        self.is_local_endpoint = self.provider == "openai" and (
+            "127.0.0.1" in base_url or "localhost" in base_url
+        )
+        self.timeout_seconds = (
+            timeout_seconds
+            if timeout_seconds is not None
+            else (120 if self.is_local_endpoint else 45)
+        )
+        self._local_lock = threading.Lock()
 
     def _resolve_provider(self, requested_provider: str) -> str:
         normalized = requested_provider.strip().lower()
@@ -91,10 +130,7 @@ class TieredLLMRouter:
         start_time = time.perf_counter()
 
         if self.provider == "mock":
-            if mock_response_fn is None:
-                payload: dict[str, object] = {}
-            else:
-                payload = mock_response_fn()
+            payload = mock_response_fn() if mock_response_fn is not None else {}
             serialized = json.dumps(payload)
             elapsed_ms = (time.perf_counter() - start_time) * 1000.0
             self.ledger.record(
@@ -111,15 +147,14 @@ class TieredLLMRouter:
             )
             return payload
 
-        if self.provider == "gemini":
-            raw_text = self._call_gemini(model_name, system_prompt, user_prompt, expect_json=True)
-        elif self.provider == "openai":
-            raw_text = self._call_openai(model_name, system_prompt, user_prompt, expect_json=True)
-        else:
-            raise ValueError(f"Unsupported LLM provider: {self.provider}")
-
+        raw_text = self._dispatch_completion(
+            model_name=model_name,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            expect_json=True,
+        )
         elapsed_ms = (time.perf_counter() - start_time) * 1000.0
-        cost_per_million_chars = 0.08 if tier == "cheap" else 1.25
+        cost_per_million_chars = 0.0 if self.is_local_endpoint else (0.08 if tier == "cheap" else 1.25)
         estimated_cost = (
             (len(system_prompt) + len(user_prompt) + len(raw_text)) / 1_000_000.0
         ) * cost_per_million_chars
@@ -135,7 +170,7 @@ class TieredLLMRouter:
                 latency_ms=round(elapsed_ms, 2),
             )
         )
-        return json.loads(raw_text)
+        return extract_json_payload(raw_text)
 
     def complete_text(
         self,
@@ -166,15 +201,14 @@ class TieredLLMRouter:
             )
             return result_text
 
-        if self.provider == "gemini":
-            result_text = self._call_gemini(model_name, system_prompt, user_prompt, expect_json=False)
-        elif self.provider == "openai":
-            result_text = self._call_openai(model_name, system_prompt, user_prompt, expect_json=False)
-        else:
-            raise ValueError(f"Unsupported LLM provider: {self.provider}")
-
+        result_text = self._dispatch_completion(
+            model_name=model_name,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            expect_json=False,
+        )
         elapsed_ms = (time.perf_counter() - start_time) * 1000.0
-        cost_per_million_chars = 0.08 if tier == "cheap" else 1.25
+        cost_per_million_chars = 0.0 if self.is_local_endpoint else (0.08 if tier == "cheap" else 1.25)
         estimated_cost = (
             (len(system_prompt) + len(user_prompt) + len(result_text)) / 1_000_000.0
         ) * cost_per_million_chars
@@ -191,6 +225,23 @@ class TieredLLMRouter:
             )
         )
         return result_text
+
+    def _dispatch_completion(
+        self,
+        model_name: str,
+        system_prompt: str,
+        user_prompt: str,
+        expect_json: bool,
+    ) -> str:
+        if self.provider == "gemini":
+            return self._call_gemini(model_name, system_prompt, user_prompt, expect_json)
+        if self.provider == "openai":
+            if self.is_local_endpoint:
+                # Serialize local model runner calls (e.g. Ollama) so parallel agents don't OOM/500 it
+                with self._local_lock:
+                    return self._call_openai(model_name, system_prompt, user_prompt, expect_json)
+            return self._call_openai(model_name, system_prompt, user_prompt, expect_json)
+        raise ValueError(f"Unsupported LLM provider: {self.provider}")
 
     def _call_gemini(
         self,
@@ -218,7 +269,10 @@ class TieredLLMRouter:
             json=request_body,
             timeout=self.timeout_seconds,
         )
-        response.raise_for_status()
+        if response.status_code >= 400:
+            raise RuntimeError(
+                f"Gemini HTTP {response.status_code}: {response.text[:400]}"
+            )
         payload = response.json()
         return str(payload["candidates"][0]["content"]["parts"][0]["text"]).strip()
 
@@ -232,23 +286,35 @@ class TieredLLMRouter:
         api_key = os.getenv("OPENAI_API_KEY")
         base_url = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
         endpoint = f"{base_url}/chat/completions"
-        request_body: dict[str, object] = {
-            "model": model_name,
-            "temperature": 0.1,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-        }
-        if expect_json:
-            request_body["response_format"] = {"type": "json_object"}
 
-        response = requests.post(
-            endpoint,
-            headers={"Authorization": f"Bearer {api_key}"},
-            json=request_body,
-            timeout=self.timeout_seconds,
-        )
-        response.raise_for_status()
+        def post_once(include_json_format: bool) -> requests.Response:
+            request_body: dict[str, object] = {
+                "model": model_name,
+                "temperature": 0.1,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+            }
+            if include_json_format:
+                request_body["response_format"] = {"type": "json_object"}
+            return requests.post(
+                endpoint,
+                headers={"Authorization": f"Bearer {api_key}"},
+                json=request_body,
+                timeout=self.timeout_seconds,
+            )
+
+        response = post_once(include_json_format=expect_json)
+        if response.status_code == 500 and self.is_local_endpoint:
+            # Retry once without response_format in case local Ollama runner choked on JSON grammar
+            time.sleep(0.5)
+            response = post_once(include_json_format=False)
+
+        if response.status_code >= 400:
+            raise RuntimeError(
+                f"LLM HTTP {response.status_code} ({endpoint}, model={model_name}): "
+                f"{response.text[:400]}"
+            )
         payload = response.json()
         return str(payload["choices"][0]["message"]["content"]).strip()

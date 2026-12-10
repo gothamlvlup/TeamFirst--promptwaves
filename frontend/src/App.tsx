@@ -24,11 +24,19 @@ export function App() {
     null
   );
   const [refreshing, setRefreshing] = useState<boolean>(false);
+  const [dataMode, setDataMode] = useState<string>("anonymised");
+  const [customTickers, setCustomTickers] = useState<string>(
+    "RELIANCE.NS,TCS.NS,HDFCBANK.NS,ICICIBANK.NS,INFY.NS,SBIN.NS,ITC.NS,LT.NS"
+  );
+  const [runError, setRunError] = useState<string>("");
 
   async function fetchReport() {
     const response = await fetch("/api/report");
     const payload: ResearchDeskReport = await response.json();
     setReport(payload);
+    if (payload.dataset_info.data_mode) {
+      setDataMode(payload.dataset_info.data_mode);
+    }
     if (payload.companies.length > 0) {
       const targetCode = selectedCompanyCode || payload.companies[0].company_code;
       setSelectedCompanyCode(targetCode);
@@ -56,18 +64,35 @@ export function App() {
     }
   }, [selectedCompanyCode, languageCode]);
 
-  async function handleRefreshRun() {
+  async function handleRefreshRun(overrideMode?: string) {
+    const targetMode = overrideMode || dataMode;
     setRefreshing(true);
+    setRunError("");
     try {
-      const response = await fetch(
-        `/api/run?lang=${encodeURIComponent(languageCode)}`,
-        { method: "POST" }
-      );
+      const params = new URLSearchParams({
+        lang: languageCode,
+        data_mode: targetMode,
+      });
+      if (targetMode === "live_nse" && customTickers.trim()) {
+        params.set("tickers", customTickers.trim());
+      }
+      const response = await fetch(`/api/run?${params.toString()}`, {
+        method: "POST",
+      });
+      if (!response.ok) {
+        const errPayload = await response.json();
+        throw new Error(errPayload.detail || "Research run failed");
+      }
       const freshReport: ResearchDeskReport = await response.json();
       setReport(freshReport);
-      if (selectedCompanyCode) {
-        await fetchCompanyDetail(selectedCompanyCode, languageCode);
+      setDataMode(freshReport.dataset_info.data_mode || targetMode);
+      if (freshReport.companies.length > 0) {
+        const nextCode = freshReport.companies[0].company_code;
+        setSelectedCompanyCode(nextCode);
+        await fetchCompanyDetail(nextCode, languageCode);
       }
+    } catch (err) {
+      setRunError(err instanceof Error ? err.message : "Failed to run pipeline");
     } finally {
       setRefreshing(false);
     }
@@ -108,7 +133,8 @@ export function App() {
           <div>
             <h1>Autonomous AI Research Desk</h1>
             <div className="subtitle">
-              Cutoff T: {report.dataset_info.cutoff_date} • Companies:{" "}
+              Mode: {(report.dataset_info.data_mode || "anonymised").toUpperCase()} • Cutoff T:{" "}
+              {report.dataset_info.cutoff_date} • Companies:{" "}
               {report.dataset_info.company_count} • Approved Docs:{" "}
               {report.dataset_info.approved_docs}/
               {report.dataset_info.total_input_docs} • Post-Cutoff Filtered:{" "}
@@ -118,15 +144,50 @@ export function App() {
                 ? " (Synthetic Demo Slice)"
                 : ""}
             </div>
+            {report.dataset_info.live_source_status && (
+              <div className="subtitle" style={{ color: "var(--accent-teal)" }}>
+                Live Feeds: {String(report.dataset_info.live_source_status.price_source || "NSE")} •
+                NSE Filings: {String(report.dataset_info.live_source_status.nse_corporate_filings ?? 0)} •
+                News RSS: {String(report.dataset_info.live_source_status.google_news_rss_docs ?? 0)} •
+                RBI RSS: {String(report.dataset_info.live_source_status.rbi_macro_rss || "n/a")} •
+                Upstox LTP: {String(report.dataset_info.live_source_status.upstox_ltp || "disabled")}
+              </div>
+            )}
+            {runError && (
+              <div style={{ color: "var(--accent-red)", marginTop: 6, fontSize: "0.86rem" }}>
+                {runError}
+              </div>
+            )}
           </div>
           <div className="controls">
+            <select
+              value={dataMode}
+              onChange={(event) => setDataMode(event.target.value)}
+              aria-label="Data source mode"
+            >
+              <option value="anonymised">Anonymised Dataset (Frozen Cutoff T)</option>
+              <option value="live_nse">Live Indian Market (NSE .NS)</option>
+            </select>
+            {dataMode === "live_nse" && (
+              <input
+                type="text"
+                value={customTickers}
+                onChange={(event) => setCustomTickers(event.target.value)}
+                placeholder="RELIANCE.NS,TCS.NS,..."
+                style={{ minWidth: 260 }}
+              />
+            )}
             <button
               type="button"
               className="primary"
               disabled={refreshing}
-              onClick={handleRefreshRun}
+              onClick={() => handleRefreshRun()}
             >
-              {refreshing ? "Running Pipeline..." : "Refresh Research Run"}
+              {refreshing
+                ? "Running Pipeline..."
+                : dataMode === "live_nse"
+                ? "Fetch Live NSE & Run"
+                : "Refresh Research Run"}
             </button>
           </div>
         </header>

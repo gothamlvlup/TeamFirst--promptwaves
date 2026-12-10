@@ -98,12 +98,24 @@ def create_app(custom_config: DeskConfig | None = None) -> FastAPI:
     def trigger_run(
         lang: str = Query(default="en"),
         max_companies: int | None = Query(default=None, ge=1, le=100),
+        data_mode: str = Query(default="anonymised"),
+        tickers: str | None = Query(default=None),
     ) -> JSONResponse:
-        fresh_report = run_research_desk(
-            config=active_config,
-            max_companies=max_companies,
-            language_code=lang,
+        parsed_tickers = (
+            [item.strip() for item in tickers.split(",") if item.strip()]
+            if tickers
+            else None
         )
+        try:
+            fresh_report = run_research_desk(
+                config=active_config,
+                max_companies=max_companies,
+                language_code=lang,
+                data_mode=data_mode,
+                tickers=parsed_tickers,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
         state["report"] = fresh_report
         return JSONResponse(content=fresh_report)
 

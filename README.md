@@ -37,4 +37,6 @@ cd ..
 uvicorn backend.api:app --host 127.0.0.1 --port 8000
 ```
 
-Place your anonymised dataset (`prices.csv` or `.parquet`, `documents.jsonl`, `metadata.json`) under `data/` (if omitted, a synthetic demo slice is generated under `data/demo/`), and optionally set `GEMINI_API_KEY` or `OPENAI_API_KEY`.
+Supports two data modes directly from the UI or `POST /api/run`:
+- **Anonymised Mode (`data_mode=anonymised`):** Loads frozen dataset (`prices.csv`/`.parquet`, `documents.jsonl`, `metadata.json`) under `data/` strictly up to cutoff $T$, or generates a synthetic demo slice under `data/demo/`.
+- **Live Indian Market Mode (`data_mode=live_nse`):** Fetches live NSE `.NS` daily prices & NIFTY 50 (`^NSEI`) via Yahoo Finance (or `yfinance` if installed), optional intraday LTP via Upstox (`UPSTOX_ACCESS_TOKEN` + `UPSTOX_INSTRUMENT_MAP`), NSE corporate disclosures (`TIER_1`), RBI press release RSS (`TIER_1`), and Google News India RSS (`TIER_3` routed through the Security Firewall). Optionally set `GEMINI_API_KEY` or `OPENAI_API_KEY`.

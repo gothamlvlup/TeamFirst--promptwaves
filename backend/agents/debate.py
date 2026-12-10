@@ -18,7 +18,7 @@ from backend.llm_router import TieredLLMRouter
 from backend.quant.calibrator import QuantStockForecast
 from backend.security.rumour_detector import RumourTrapAlert
 from backend.security.sanitizer import SourceDocument
-from backend.security.trust_tiers import TrustTier
+from backend.security.trust_tiers import TrustTier, classify_trust_tier
 
 SENTENCE_SPLIT_PATTERN = re.compile(r"(?<=[.!?])\s+")
 
@@ -107,6 +107,101 @@ def _format_docs_for_prompt(documents: list[SourceDocument]) -> str:
     return "\n\n".join(blocks)
 
 
+def _normalize_claims(raw_claims: object) -> list[dict[str, object]]:
+    """Coerce model claim dicts safely before strict Pydantic + citation validation."""
+    if not isinstance(raw_claims, list):
+        return []
+    cleaned: list[dict[str, object]] = []
+    for item in raw_claims:
+        if not isinstance(item, dict):
+            continue
+        claim_text = str(item.get("claim", "")).strip()
+        doc_id = str(item.get("doc_id", "")).strip()
+        quote_text = str(item.get("verbatim_quote", "")).strip()
+        if len(claim_text) < 5 or not doc_id or len(quote_text) < 8:
+            continue
+        tier_value = classify_trust_tier(str(item.get("trust_tier", "TIER_3"))).value
+        cleaned.append(
+            {
+                "claim": claim_text,
+                "doc_id": doc_id,
+                "verbatim_quote": quote_text,
+                "trust_tier": tier_value,
+            }
+        )
+    return cleaned
+
+
+def _validate_specialist_payload(
+    raw_payload: dict[str, object],
+    agent_role: str,
+    company_code: str,
+) -> SpecialistBrief:
+    """Normalize real LLM JSON quirks cleanly without relaxing claim schema checks."""
+    raw_stance = str(raw_payload.get("stance", "neutral")).strip().lower()
+    if raw_stance in ("bullish", "positive", "buy", "overweight"):
+        normalized_stance = "bullish"
+    elif raw_stance in ("bearish", "negative", "sell", "underweight"):
+        normalized_stance = "bearish"
+    else:
+        normalized_stance = "neutral"
+
+    summary_text = str(raw_payload.get("summary", "")).strip()
+    if len(summary_text) < 10:
+        summary_text = f"{agent_role} summary for {company_code}: {summary_text or 'neutral assessment'}."
+
+    raw_warnings = raw_payload.get("rumour_warnings", [])
+    warnings = (
+        [str(item) for item in raw_warnings if str(item).strip()]
+        if isinstance(raw_warnings, list)
+        else []
+    )
+    return SpecialistBrief.model_validate(
+        {
+            "agent_role": agent_role,
+            "company_code": company_code,
+            "stance": normalized_stance,
+            "summary": summary_text,
+            "claims": _normalize_claims(raw_payload.get("claims", [])),
+            "rumour_warnings": warnings,
+        }
+    )
+
+
+def _validate_judge_payload(
+    raw_payload: dict[str, object],
+    company_code: str,
+) -> JudgeVerdict:
+    """Normalize Judge JSON fields and coerce discrete conviction_score into {-2..+2}."""
+    raw_score = raw_payload.get("conviction_score", 0)
+    try:
+        numeric_score = int(round(float(str(raw_score).strip())))
+    except (ValueError, TypeError):
+        numeric_score = 0
+    bounded_score = max(-2, min(2, numeric_score))
+
+    thesis_text = str(raw_payload.get("directional_thesis", "")).strip()
+    if len(thesis_text) < 10:
+        thesis_text = f"{company_code} directional research synthesis (conviction {bounded_score:+d})."
+
+    raw_risks = raw_payload.get("key_risks", [])
+    risks = (
+        [str(item) for item in raw_risks if str(item).strip()]
+        if isinstance(raw_risks, list)
+        else []
+    )
+    return JudgeVerdict.model_validate(
+        {
+            "company_code": company_code,
+            "directional_thesis": thesis_text,
+            "conviction_score": bounded_score,
+            "key_risks": risks,
+            "claims": _normalize_claims(raw_payload.get("claims", [])),
+            "educational_disclaimer": EDUCATIONAL_DISCLAIMER,
+        }
+    )
+
+
 def _build_specialist_system_prompt(role_instruction: str) -> str:
     return (
         f"{role_instruction}\n"
@@ -193,9 +288,7 @@ def _run_forensic_skeptic(
         user_prompt=user_prompt,
         mock_response_fn=mock_forensic,
     )
-    raw_payload["agent_role"] = "forensic_skeptic"
-    raw_payload["company_code"] = company_code
-    return SpecialistBrief.model_validate(raw_payload)
+    return _validate_specialist_payload(raw_payload, "forensic_skeptic", company_code)
 
 
 def _run_fundamental_bull(
@@ -255,9 +348,7 @@ def _run_fundamental_bull(
         user_prompt=user_prompt,
         mock_response_fn=mock_bull,
     )
-    raw_payload["agent_role"] = "fundamental_bull"
-    raw_payload["company_code"] = company_code
-    return SpecialistBrief.model_validate(raw_payload)
+    return _validate_specialist_payload(raw_payload, "fundamental_bull", company_code)
 
 
 def _run_macro_risk(
@@ -321,9 +412,7 @@ def _run_macro_risk(
         user_prompt=user_prompt,
         mock_response_fn=mock_macro,
     )
-    raw_payload["agent_role"] = "macro_risk"
-    raw_payload["company_code"] = company_code
-    return SpecialistBrief.model_validate(raw_payload)
+    return _validate_specialist_payload(raw_payload, "macro_risk", company_code)
 
 
 def _run_judge(
@@ -408,9 +497,7 @@ def _run_judge(
         user_prompt=user_prompt,
         mock_response_fn=mock_judge,
     )
-    raw_payload["company_code"] = company_code
-    raw_payload["educational_disclaimer"] = EDUCATIONAL_DISCLAIMER
-    return JudgeVerdict.model_validate(raw_payload)
+    return _validate_judge_payload(raw_payload, company_code)
 
 
 def run_company_debate(
@@ -441,7 +528,8 @@ def run_company_debate(
         doc.doc_id: doc for doc in (company_docs + macro_docs)
     }
 
-    with ThreadPoolExecutor(max_workers=3) as executor:
+    specialist_workers = 1 if llm_router.is_local_endpoint else 3
+    with ThreadPoolExecutor(max_workers=specialist_workers) as executor:
         forensic_future = executor.submit(
             _run_forensic_skeptic,
             company_code,
